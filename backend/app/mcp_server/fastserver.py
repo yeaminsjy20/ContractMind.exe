@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from typing import Any
+import json
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel
@@ -134,9 +135,12 @@ async def mcp_jsonrpc_endpoint(
                 "jsonrpc": "2.0",
                 "id": req.id,
                 "result": {
-                    "content": [{"type": "text", "text": str(output)}]
-                    if isinstance(output, str)
-                    else [{"type": "json", "json": output}],
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": output if isinstance(output, str) else json.dumps(output, default=str),
+                        }
+                    ],
                     "data": output,
                 },
             }
@@ -164,8 +168,14 @@ async def _dispatch_tool(
         )
 
     if tool_name == "query_contract_rag":
+        cid = str(args.get("contract_id", ""))
+        if cid and not rag_engine.has_contract_index(cid):
+            res = await db.execute(select(Contract).where(Contract.id == cid))
+            contract = res.scalars().first()
+            if contract and contract.extracted_sections:
+                rag_engine.index_contract(contract.id, contract.extracted_sections)
         return rag_engine.query_similar(
-            contract_id=str(args.get("contract_id", "")),
+            contract_id=cid,
             query=str(args.get("query", "")),
             n_results=int(args.get("n_results", 4)),
         )

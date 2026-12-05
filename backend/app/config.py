@@ -18,8 +18,8 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    APP_NAME: str = "ContractMind v2.0"
-    APP_VERSION: str = "2.0.0"
+    APP_NAME: str = "ContractMind v3.0"
+    APP_VERSION: str = "3.0.0"
     VERCEL: bool = os.getenv("VERCEL", "0") == "1"
 
     DEFAULT_LLM_PROVIDER: str = "gemini"

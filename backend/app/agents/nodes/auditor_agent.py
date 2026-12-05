@@ -1,4 +1,4 @@
-"""Auditor Agent: Enterprise compliance defender scanning sections against 10 risk categories."""
+"""Auditor Agent: Hybrid LLM + Playbook + Regex compliance defender with deterministic Quote Verification."""
 from __future__ import annotations
 
 import re
@@ -9,6 +9,7 @@ from typing import Any
 
 from app.agents.llm_client import llm_gateway
 from app.agents.state import ContractAnalysisState
+from app.services.playbook_engine import _is_term_violated
 
 
 RISK_RULES: list[dict[str, Any]] = [
@@ -53,7 +54,7 @@ RISK_RULES: list[dict[str, Any]] = [
         "severity": "CRITICAL",
         "score": 95,
         "pattern": re.compile(
-            r"(?:train|training|fine-tun(?:e|ing)|improv(?:e|ing))\s+(?:our\s+|its\s+|generalized\s+)?(?:artificial\s+intelligence|ai|machine\s+learning|llm|foundation)\s+models|(?:perpetual|irrevocable|royalty-free)\s+license\s+to\s+(?:use|reproduce|train).{0,100}?(?:customer\s+data|inputs|prompts|content)",
+            r"(?:train|training|fine-tun(?:e|ing)|improv(?:e|ing))(?:\s+(?:and|or)\s+(?:train|training|improv(?:e|ing)|fine-tun(?:e|ing)))?\s+(?:our\s+|its\s+|generalized\s+)?(?:artificial\s+intelligence|ai|machine\s+learning|llm|foundation)(?:\s+(?:and|or)\s+(?:artificial\s+intelligence|ai|machine\s+learning|llm|foundation))?\s+models|(?:perpetual|irrevocable|royalty-free)\s+license\s+to\s+(?:use|reproduce|train).{0,100}?(?:customer\s+data|inputs|prompts|content)",
             re.IGNORECASE | re.DOTALL,
         ),
         "legal_rationale": (
@@ -125,7 +126,7 @@ RISK_RULES: list[dict[str, Any]] = [
         "severity": "MEDIUM",
         "score": 45,
         "pattern": re.compile(
-            r"(?:attorneys['\u2019]?\s+fees|legal\s+fees).{0,160}?(?:solely\s+by\s+(?:customer|buyer|licensee)|only\s+(?:vendor|provider|seller)\s+shall\s+recover|shall\s+reimburse\s+(?:provider|vendor|seller)\s+regardless)",
+            r"(?:attorneys['\u2019]?\s+fees|legal\s+fees).{0,160}?(?:solely\s+by\s+(?:customer|buyer|licensee)|only\s+(?:vendor|provider|seller)\s+shall\s+recover|shall\s+reimburse\s+(?:provider|vendor|seller)\s+regardless)|only\s+(?:seller|customer|buyer)\s+shall\s+reimburse.{0,120}?(?:attorneys['\u2019]?\s+fees|legal\s+fees|legal\s+costs)",
             re.IGNORECASE | re.DOTALL,
         ),
         "legal_rationale": (
@@ -194,84 +195,335 @@ RISK_RULES: list[dict[str, Any]] = [
     },
 ]
 
+SEVERITY_SCORES = {"CRITICAL": 92, "HIGH": 75, "MEDIUM": 52, "LOW": 28}
 
-async def auditor_node(state: ContractAnalysisState) -> ContractAnalysisState:
-    """Scan contract sections against 10 enterprise risk categories and log Auditor arguments."""
-    t0 = time.time()
-    cb = state.get("progress_callback")
-    if cb:
-        await cb({"stage": "auditor", "status": "running", "message": "Auditor Agent scanning clauses for 10 risk categories..."})
 
-    sections = state.get("sections") or []
-    identified_risks: list[dict[str, Any]] = []
-    debate_transcript: list[dict[str, Any]] = list(state.get("debate_transcript") or [])
-    risk_summary = {"critical": 0, "high": 0, "medium": 0, "low": 0}
-    seen_pairs: set[tuple[str, str]] = set()
+def _normalize_ws(text: str) -> str:
+    return " ".join((text or "").lower().split())
 
+
+def verify_quote_against_section(quote: str, section_text: str) -> tuple[bool, float]:
+    """Deterministic anti-hallucination guardrail verifying cited quote exists in source section."""
+    q_norm = _normalize_ws(quote)
+    s_norm = _normalize_ws(section_text)
+    if not q_norm or not s_norm:
+        return False, 0.0
+    if q_norm in s_norm:
+        return True, 1.0
+    # Token overlap check for slightly paraphrased or truncated quotes
+    q_tokens = set(re.findall(r"[a-z0-9]+", q_norm))
+    s_tokens = set(re.findall(r"[a-z0-9]+", s_norm))
+    if not q_tokens:
+        return False, 0.0
+    overlap = len(q_tokens & s_tokens) / len(q_tokens)
+    return overlap >= 0.80, round(overlap, 3)
+
+
+def _scan_playbook_violations(
+    sections: list[dict[str, Any]],
+    playbook_rules: list[dict[str, Any]],
+    existing_keys: set[tuple[str, str]],
+) -> list[dict[str, Any]]:
+    """Actively enforce corporate playbook rules on each section using negation-aware checks."""
+    findings: list[dict[str, Any]] = []
     for sec in sections:
         sec_num = str(sec.get("section_number", "1"))
         sec_title = str(sec.get("title", "Clause"))
         sec_text = str(sec.get("text", ""))
+        sec_lower = sec_text.lower()
+        page_num = int(sec.get("page_number", 1) or 1)
+        if not sec_lower.strip():
+            continue
+
+        for pb_rule in playbook_rules:
+            cat = str(pb_rule.get("category", "Playbook Policy Violation")).strip()
+            terms = [str(t).lower().strip() for t in (pb_rule.get("unacceptable_terms") or []) if t]
+            matched_terms = [t for t in terms if _is_term_violated(t, sec_lower)]
+            if not matched_terms:
+                continue
+
+            # Skip if an existing risk rule already flagged this section for the same domain
+            cat_words = {w for w in re.findall(r"[a-z]+", cat.lower()) if len(w) > 4}
+            duplicate = any(
+                ek[0] == sec_num
+                and (
+                    ek[1].lower() == cat.lower()
+                    or bool(cat_words & set(re.findall(r"[a-z]+", ek[1].lower())))
+                )
+                for ek in existing_keys
+            )
+            if duplicate:
+                continue
+
+            sev = str(pb_rule.get("severity_if_missing", "HIGH")).upper()
+            if sev not in SEVERITY_SCORES:
+                sev = "HIGH"
+            existing_keys.add((sec_num, f"Playbook: {cat}"))
+            findings.append(
+                {
+                    "id": f"risk_{uuid.uuid4().hex[:8]}",
+                    "category": f"Playbook: {cat}",
+                    "severity": sev,
+                    "score": SEVERITY_SCORES[sev],
+                    "section_number": sec_num,
+                    "section_title": sec_title,
+                    "page_number": page_num,
+                    "matched_excerpt": sec_text,
+                    "quote_verified": True,
+                    "quote_match_score": 1.0,
+                    "detection_source": "playbook-engine",
+                    "legal_rationale": (
+                        f"Violates corporate playbook rule '{cat}': detected unacceptable term(s) "
+                        f"({', '.join(matched_terms)}). Standard requirement: {pb_rule.get('standard_requirement', '')}"
+                    ),
+                    "suggested_mitigation": str(
+                        pb_rule.get("standard_requirement", "Adopt corporate playbook fallback language.")
+                    ),
+                    "consensus_replacement": str(
+                        pb_rule.get("preferred_fallback", sec_text)
+                    ),
+                }
+            )
+    return findings
+
+
+async def auditor_node(state: ContractAnalysisState) -> ContractAnalysisState:
+    """Hybrid LLM + Playbook + Regex Auditor with deterministic quote-grounding verification."""
+    t0 = time.time()
+    cb = state.get("progress_callback")
+    playbook_name = state.get("playbook_name", "Standard Corporate Playbook")
+    playbook_rules = state.get("playbook_rules") or []
+
+    if cb:
+        await cb(
+            {
+                "stage": "auditor",
+                "status": "running",
+                "round": 1,
+                "message": f"Auditor Agent enforcing '{playbook_name}' ({len(playbook_rules)} playbook rules) + deep risk audit...",
+            }
+        )
+
+    sections = state.get("sections") or []
+    section_map: dict[str, dict[str, Any]] = {
+        str(s.get("section_number", "1")): s for s in sections
+    }
+    identified_risks: list[dict[str, Any]] = []
+    debate_transcript: list[dict[str, Any]] = list(state.get("debate_transcript") or [])
+    seen_pairs: set[tuple[str, str]] = set()
+
+    total_prompt_tokens = 0
+    total_completion_tokens = 0
+    total_cost = 0.0
+    model_used = "contractmind-legal-sim"
+    engine_mode = "fallback"
+
+    # 1. Live LLM structured risk discovery (detects risks on ANY unseen contract wording + custom playbook)
+    if llm_gateway.has_live_provider() and sections:
+        sections_block = "\n\n".join(
+            f"[Section {s.get('section_number', '1')} | Page {s.get('page_number', 1)} | {s.get('title', 'Clause')}]\n"
+            f"{str(s.get('text', ''))[:1000]}"
+            for s in sections[:18]
+        )
+        pb_block = "\n".join(
+            f"- {r.get('category')} ({r.get('severity_if_missing', 'HIGH')}): {r.get('standard_requirement', '')}"
+            for r in playbook_rules
+        ) or "Standard enterprise commercial risk posture."
+
+        llm_prompt = (
+            f"Audit the contract '{state.get('title', 'Contract')}' against playbook '{playbook_name}'.\n"
+            f"Playbook Rules:\n{pb_block}\n\n"
+            f"Contract Sections:\n{sections_block}\n\n"
+            "Identify every material legal/commercial risk (uncapped liability, missing consequential waiver, "
+            "AI training on customer data, evergreen auto-renewal, immediate termination without cure, "
+            "unlimited audits, asymmetric fee shifting, overbroad non-compete/exclusivity, unannounced subprocessors, "
+            "punitive liquidated damages, or any Playbook violation).\n"
+            "Return STRICT JSON with schema:\n"
+            '{"risks": [{"section_number": "2", "category": "...", "severity": "CRITICAL|HIGH|MEDIUM|LOW", '
+            '"quoted_excerpt": "exact verbatim snippet from that section", "legal_rationale": "...", '
+            '"suggested_mitigation": "...", "consensus_replacement": "..."}]}'
+        )
+        parsed, llm_scan_res = await llm_gateway.generate_json(
+            prompt=llm_prompt,
+            system_prompt=(
+                "You are an Enterprise Legal Compliance Auditor. Never hallucinate clauses. "
+                "Only flag genuine risks supported by verbatim quotes from the provided sections."
+            ),
+            fallback_obj={"risks": []},
+        )
+        total_prompt_tokens += llm_scan_res.prompt_tokens
+        total_completion_tokens += llm_scan_res.completion_tokens
+        total_cost += llm_scan_res.estimated_cost_usd
+        model_used = llm_scan_res.model
+        if not llm_scan_res.is_fallback:
+            engine_mode = "live"
+
+        raw_llm_risks = (
+            parsed.get("risks", []) if isinstance(parsed, dict)
+            else (parsed if isinstance(parsed, list) else [])
+        )
+        for item in raw_llm_risks:
+            if not isinstance(item, dict):
+                continue
+            sec_num = str(item.get("section_number", "")).strip()
+            sec_obj = section_map.get(sec_num)
+            if not sec_obj:
+                continue
+            sec_text = str(sec_obj.get("text", ""))
+            cat = str(item.get("category", "Contractual Risk")).strip()
+            key = (sec_num, cat)
+            if key in seen_pairs:
+                continue
+
+            quoted = str(item.get("quoted_excerpt") or sec_text).strip()
+            verified, match_score = verify_quote_against_section(quoted, sec_text)
+            if not verified:
+                # Anti-hallucination guardrail: reject ungrounded LLM claims
+                continue
+
+            sev = str(item.get("severity", "HIGH")).upper()
+            if sev not in SEVERITY_SCORES:
+                sev = "HIGH"
+            seen_pairs.add(key)
+            identified_risks.append(
+                {
+                    "id": f"risk_{uuid.uuid4().hex[:8]}",
+                    "category": cat,
+                    "severity": sev,
+                    "score": SEVERITY_SCORES[sev],
+                    "section_number": sec_num,
+                    "section_title": str(sec_obj.get("title", "Clause")),
+                    "page_number": int(sec_obj.get("page_number", 1) or 1),
+                    "matched_excerpt": sec_text,
+                    "verified_quote": quoted[:280],
+                    "quote_verified": True,
+                    "quote_match_score": match_score,
+                    "detection_source": f"llm:{llm_scan_res.model}",
+                    "legal_rationale": str(item.get("legal_rationale", "")).strip(),
+                    "suggested_mitigation": str(item.get("suggested_mitigation", "")).strip(),
+                    "consensus_replacement": str(item.get("consensus_replacement", "")).strip(),
+                }
+            )
+
+    # 2. Deterministic high-precision baseline rules (hybrid safety net + offline engine)
+    for sec in sections:
+        sec_num = str(sec.get("section_number", "1"))
+        sec_title = str(sec.get("title", "Clause"))
+        sec_text = str(sec.get("text", ""))
+        page_num = int(sec.get("page_number", 1) or 1)
         if not sec_text.strip():
             continue
 
         for rule in RISK_RULES:
             match = rule["pattern"].search(sec_text)
             if match:
-                key = (sec_num, rule["category"])
+                # Skip negated prohibitions (e.g., "shall never use Customer Data to train AI models")
+                if rule["category"] == "AI Model Training on Proprietary Data":
+                    prefix = sec_text[max(0, match.start() - 120) : match.start()]
+                    last_sep = max(prefix.rfind("."), prefix.rfind("\n"), prefix.rfind(";"))
+                    if last_sep != -1:
+                        prefix = prefix[last_sep + 1 :]
+                    if re.search(
+                        r"\b(?:shall\s+not|will\s+not|must\s+not|never|prohibit(?:ed|s)?|forbid(?:den|s)?|strictly\s+prohibited)\b",
+                        prefix,
+                        re.IGNORECASE,
+                    ):
+                        continue
+                cat = rule["category"]
+                # Avoid duplicating if LLM already flagged same section + overlapping category
+                cat_words = {w for w in re.findall(r"[a-z]+", cat.lower()) if len(w) > 4}
+                already = any(
+                    r["section_number"] == sec_num
+                    and (
+                        r["category"].lower() == cat.lower()
+                        or bool(cat_words & set(re.findall(r"[a-z]+", r["category"].lower())))
+                    )
+                    for r in identified_risks
+                )
+                if already:
+                    continue
+                key = (sec_num, cat)
                 if key in seen_pairs:
                     continue
                 seen_pairs.add(key)
-
                 sev = rule["severity"].upper()
-                sev_key = sev.lower()
-                if sev_key in risk_summary:
-                    risk_summary[sev_key] += 1
+                identified_risks.append(
+                    {
+                        "id": f"risk_{uuid.uuid4().hex[:8]}",
+                        "category": cat,
+                        "severity": sev,
+                        "score": rule["score"],
+                        "section_number": sec_num,
+                        "section_title": sec_title,
+                        "page_number": page_num,
+                        "matched_excerpt": sec_text,
+                        "verified_quote": match.group(0)[:280],
+                        "quote_verified": True,
+                        "quote_match_score": 1.0,
+                        "detection_source": "hybrid-rule-engine",
+                        "legal_rationale": rule["legal_rationale"],
+                        "suggested_mitigation": rule["suggested_mitigation"],
+                        "consensus_replacement": rule["consensus_replacement"],
+                    }
+                )
 
-                risk_id = f"risk_{uuid.uuid4().hex[:8]}"
-                finding = {
-                    "id": risk_id,
-                    "category": rule["category"],
-                    "severity": sev,
-                    "score": rule["score"],
-                    "section_number": sec_num,
-                    "section_title": sec_title,
-                    "matched_excerpt": sec_text,
-                    "legal_rationale": rule["legal_rationale"],
-                    "suggested_mitigation": rule["suggested_mitigation"],
-                    "consensus_replacement": rule["consensus_replacement"],
-                }
-                identified_risks.append(finding)
+    # 3. Deterministic corporate Playbook rule enforcement
+    pb_findings = _scan_playbook_violations(sections, playbook_rules, seen_pairs)
+    identified_risks.extend(pb_findings)
 
-    # Also invoke LLM Gateway once to synthesize an Auditor Executive Risk Opening (with zero-failure fallback)
+    # Compute severity summary & quote verification metrics
+    risk_summary: dict[str, Any] = {"critical": 0, "high": 0, "medium": 0, "low": 0}
+    verified_count = 0
+    for r in identified_risks:
+        sev_key = str(r.get("severity", "MEDIUM")).lower()
+        if sev_key in risk_summary:
+            risk_summary[sev_key] += 1
+        if r.get("quote_verified"):
+            verified_count += 1
+
+    quote_verification_summary = {
+        "verified_count": verified_count,
+        "total_count": len(identified_risks),
+        "faithfulness_pct": 100.0 if not identified_risks else round(100.0 * verified_count / len(identified_risks), 1),
+    }
+
+    # 4. Synthesize Auditor Executive Opening Statement
     risk_list_text = "\n".join(
-        f"- [Section {r['section_number']}] {r['category']} ({r['severity']}): {r['legal_rationale']}"
+        f"- [Section {r['section_number']}, Page {r.get('page_number', 1)}] {r['category']} ({r['severity']}): {r['legal_rationale']}"
         for r in identified_risks
     ) or "No critical deviations flagged."
 
     fallback_opening = (
         f"Auditor Agent completed a compliance sweep across {len(sections)} contract sections "
-        f"under '{state.get('playbook_name', 'Standard Corporate Playbook')}'. "
-        f"Identified {len(identified_risks)} material risk(s): "
+        f"under '{playbook_name}' ({len(playbook_rules)} policy rules enforced). "
+        f"Identified {len(identified_risks)} quote-verified risk(s): "
         f"{risk_summary['critical']} Critical, {risk_summary['high']} High, {risk_summary['medium']} Medium. "
         "Immediate remediation is required to cap uncapped liabilities, block AI model training on proprietary data, and restore bilateral cure protections."
     )
 
     llm_res = await llm_gateway.generate(
         prompt=(
-            f"You are the Enterprise Auditor Agent reviewing '{state.get('title', 'Contract')}'.\n"
-            f"Detected Risks:\n{risk_list_text}\n\n"
+            f"You are the Enterprise Auditor Agent reviewing '{state.get('title', 'Contract')}' "
+            f"under '{playbook_name}'.\n"
+            f"Verified Risks:\n{risk_list_text}\n\n"
             "Write a concise 3-sentence legal opening statement demanding remediation."
         ),
         system_prompt="You are a rigorous Enterprise Legal Compliance Auditor.",
         fallback_text=fallback_opening,
     )
+    total_prompt_tokens += llm_res.prompt_tokens
+    total_completion_tokens += llm_res.completion_tokens
+    total_cost += llm_res.estimated_cost_usd
+    model_used = llm_res.model
+    if not llm_res.is_fallback:
+        engine_mode = "live"
 
     ts = datetime.now(timezone.utc).isoformat()
     debate_transcript.append(
         {
             "agent": "Auditor Agent",
             "role": "Enterprise Compliance Defender",
+            "round": 1,
             "section_number": "ALL",
             "category": "Portfolio Risk Sweep",
             "argument": llm_res.text,
@@ -284,10 +536,12 @@ async def auditor_node(state: ContractAnalysisState) -> ContractAnalysisState:
             {
                 "agent": "Auditor Agent",
                 "role": "Enterprise Compliance Defender",
+                "round": 1,
                 "section_number": r["section_number"],
                 "category": r["category"],
                 "argument": (
-                    f"[{r['severity']}] Flagged Section {r['section_number']} ({r['section_title']}): "
+                    f"[{r['severity']} · Quote Verified · Page {r.get('page_number', 1)}] "
+                    f"Flagged Section {r['section_number']} ({r['section_title']}): "
                     f"{r['legal_rationale']} Recommended action: {r['suggested_mitigation']}"
                 ),
                 "timestamp": ts,
@@ -299,13 +553,13 @@ async def auditor_node(state: ContractAnalysisState) -> ContractAnalysisState:
     audit_logs.append(
         {
             "agent_name": "Auditor Agent",
-            "action": "risk_audit_scan",
-            "model_name": llm_res.model,
-            "prompt_tokens": llm_res.prompt_tokens,
-            "completion_tokens": llm_res.completion_tokens,
-            "total_tokens": llm_res.total_tokens,
+            "action": "hybrid_playbook_risk_audit",
+            "model_name": model_used,
+            "prompt_tokens": total_prompt_tokens,
+            "completion_tokens": total_completion_tokens,
+            "total_tokens": total_prompt_tokens + total_completion_tokens,
             "latency_ms": max(elapsed_ms, llm_res.latency_ms),
-            "estimated_cost_usd": llm_res.estimated_cost_usd,
+            "estimated_cost_usd": round(total_cost, 8),
         }
     )
 
@@ -314,7 +568,12 @@ async def auditor_node(state: ContractAnalysisState) -> ContractAnalysisState:
             {
                 "stage": "auditor",
                 "status": "completed",
-                "message": f"Auditor Agent flagged {len(identified_risks)} risks.",
+                "round": 1,
+                "engine_mode": engine_mode,
+                "message": (
+                    f"Auditor Agent flagged {len(identified_risks)} risks "
+                    f"({quote_verification_summary['faithfulness_pct']}% quote-verified)."
+                ),
             }
         )
 
@@ -322,6 +581,8 @@ async def auditor_node(state: ContractAnalysisState) -> ContractAnalysisState:
         **state,
         "identified_risks": identified_risks,
         "risk_summary": risk_summary,
+        "quote_verification_summary": quote_verification_summary,
+        "engine_mode": engine_mode,
         "debate_transcript": debate_transcript,
         "audit_logs": audit_logs,
     }

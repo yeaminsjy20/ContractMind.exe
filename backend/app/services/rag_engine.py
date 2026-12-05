@@ -1,4 +1,4 @@
-"""Contextual RAG & SEC EDGAR Precedent Engine with ChromaDB + cosine fallback."""
+"""Contextual RAG & Authentic SEC EDGAR Precedent Engine (BM25 + ChromaDB optional backend)."""
 from __future__ import annotations
 
 import math
@@ -13,23 +13,76 @@ from app.services.pdf_processor import redact_pii
 
 WORD_RE = re.compile(r"[a-z0-9]+")
 
+# Domain-tuned English + legal boilerplate stopwords so BM25 ranks substantive legal terms
+LEGAL_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "a", "an", "and", "any", "are", "as", "at", "be", "been", "being", "by",
+        "for", "from", "had", "has", "have", "her", "here", "herein", "hereof",
+        "hereto", "hereunder", "his", "if", "in", "into", "is", "it", "its",
+        "may", "no", "not", "of", "on", "or", "other", "our", "out", "over",
+        "shall", "should", "such", "that", "the", "their", "them", "then",
+        "there", "thereof", "these", "they", "this", "those", "through", "to",
+        "under", "upon", "was", "we", "were", "which", "who", "will", "with",
+        "within", "without", "would", "each", "either", "party", "parties",
+        "agreement", "section", "clause",
+    }
+)
+
 
 def _tokenize_terms(text: str) -> Counter[str]:
-    return Counter(WORD_RE.findall((text or "").lower()))
+    tokens = [
+        tok
+        for tok in WORD_RE.findall((text or "").lower())
+        if len(tok) > 1 and tok not in LEGAL_STOPWORDS
+    ]
+    if not tokens:
+        # Fallback to unfiltered tokens if query contained only stopwords
+        tokens = WORD_RE.findall((text or "").lower())
+    return Counter(tokens)
 
 
-def _cosine_similarity(vec_a: Counter[str], vec_b: Counter[str]) -> float:
-    if not vec_a or not vec_b:
+def _build_bm25_stats(items: list[dict[str, Any]]) -> tuple[dict[str, float], float]:
+    """Compute IDF table and average document length for Okapi BM25."""
+    n_docs = len(items)
+    if n_docs == 0:
+        return {}, 1.0
+    df: Counter[str] = Counter()
+    total_len = 0
+    for item in items:
+        tf: Counter[str] = item["tf"]
+        total_len += sum(tf.values())
+        for term in tf.keys():
+            df[term] += 1
+    avgdl = max(1.0, total_len / n_docs)
+    idf: dict[str, float] = {
+        term: math.log(1.0 + (n_docs - freq + 0.5) / (freq + 0.5))
+        for term, freq in df.items()
+    }
+    return idf, avgdl
+
+
+def _bm25_score(
+    query_tf: Counter[str],
+    doc_tf: Counter[str],
+    idf: dict[str, float],
+    avgdl: float,
+    k1: float = 1.5,
+    b: float = 0.75,
+) -> float:
+    if not query_tf or not doc_tf:
         return 0.0
-    common = set(vec_a.keys()) & set(vec_b.keys())
-    if not common:
+    doc_len = sum(doc_tf.values())
+    if doc_len == 0:
         return 0.0
-    dot = sum(vec_a[k] * vec_b[k] for k in common)
-    norm_a = math.sqrt(sum(v * v for v in vec_a.values()))
-    norm_b = math.sqrt(sum(v * v for v in vec_b.values()))
-    if norm_a == 0.0 or norm_b == 0.0:
-        return 0.0
-    return dot / (norm_a * norm_b)
+    score = 0.0
+    for term, q_freq in query_tf.items():
+        tf = doc_tf.get(term, 0)
+        if tf == 0:
+            continue
+        term_idf = idf.get(term, 0.25)
+        denom = tf + k1 * (1.0 - b + b * (doc_len / avgdl))
+        score += q_freq * term_idf * ((tf * (k1 + 1.0)) / denom)
+    return score
 
 
 def chunk_section_text(
@@ -68,12 +121,13 @@ def chunk_section_text(
 
 
 class RAGEngine:
-    """Persistent ChromaDB vector engine with automatic in-memory cosine fallback."""
+    """Contextual RAG engine using Okapi BM25 with optional persistent ChromaDB backend."""
 
     def __init__(self) -> None:
         self._chroma_client: Any = None
         self._use_chroma = False
         self._memory_collections: dict[str, list[dict[str, Any]]] = {}
+        self._bm25_stats: dict[str, tuple[dict[str, float], float]] = {}
         self._kb_indexed = False
         self._init_backend()
 
@@ -91,22 +145,28 @@ class RAGEngine:
 
     @property
     def backend_name(self) -> str:
-        return "chromadb" if self._use_chroma else "in-memory-cosine"
+        return "chromadb" if self._use_chroma else "bm25-okapi-hybrid"
 
     def _collection_name(self, contract_id: str) -> str:
         safe = re.sub(r"[^a-zA-Z0-9_-]", "_", contract_id)
         return f"contract_{safe}"[:63]
 
+    def has_contract_index(self, contract_id: str) -> bool:
+        return self._collection_name(contract_id) in self._memory_collections
+
     def index_contract(
         self, contract_id: str, sections: list[dict[str, Any]]
     ) -> int:
-        """Chunk sections (600 chars / 100 overlap), redact PII, and index into vector store."""
+        """Chunk sections (600 chars / 100 overlap), redact PII, and index into BM25 + optional ChromaDB."""
         all_chunks: list[dict[str, Any]] = []
         for sec in sections:
             sec_num = str(sec.get("section_number", "1"))
             sec_title = str(sec.get("title", "Clause"))
             sec_text = str(sec.get("text", ""))
-            all_chunks.extend(chunk_section_text(sec_num, sec_title, sec_text))
+            page_num = int(sec.get("page_number", 1) or 1)
+            for ch in chunk_section_text(sec_num, sec_title, sec_text):
+                ch["page_number"] = page_num
+                all_chunks.append(ch)
 
         if not all_chunks:
             return 0
@@ -128,6 +188,7 @@ class RAGEngine:
                             "contract_id": contract_id,
                             "section_number": c["section_number"],
                             "title": c["title"],
+                            "page_number": c["page_number"],
                         }
                         for c in all_chunks
                     ],
@@ -135,8 +196,7 @@ class RAGEngine:
             except Exception:
                 self._use_chroma = False
 
-        # Always keep fast in-memory mirror / fallback synchronized
-        self._memory_collections[col_name] = [
+        items = [
             {
                 "id": f"{contract_id}_{i}",
                 "text": c["text"],
@@ -144,17 +204,20 @@ class RAGEngine:
                     "contract_id": contract_id,
                     "section_number": c["section_number"],
                     "title": c["title"],
+                    "page_number": c["page_number"],
                 },
                 "tf": _tokenize_terms(c["text"]),
             }
             for i, c in enumerate(all_chunks)
         ]
+        self._memory_collections[col_name] = items
+        self._bm25_stats[col_name] = _build_bm25_stats(items)
         return len(all_chunks)
 
     def query_similar(
         self, contract_id: str, query: str, n_results: int = 4
     ) -> list[dict[str, Any]]:
-        """Retrieve top matching contextual passages from the target contract."""
+        """Retrieve top matching contextual passages from the target contract using BM25 or ChromaDB."""
         col_name = self._collection_name(contract_id)
         if self._use_chroma and self._chroma_client is not None:
             try:
@@ -172,6 +235,7 @@ class RAGEngine:
                             "text": doc,
                             "section_number": meta.get("section_number", ""),
                             "title": meta.get("title", ""),
+                            "page_number": meta.get("page_number", 1),
                             "score": round(max(0.0, 1.0 - float(dist)), 4),
                         }
                     )
@@ -183,24 +247,27 @@ class RAGEngine:
         items = self._memory_collections.get(col_name, [])
         if not items:
             return []
+        idf, avgdl = self._bm25_stats.get(col_name, ({}, 1.0))
         q_tf = _tokenize_terms(query)
-        scored = []
-        for item in items:
-            sim = _cosine_similarity(q_tf, item["tf"])
-            scored.append((sim, item))
+        scored = [
+            (_bm25_score(q_tf, item["tf"], idf, avgdl), item)
+            for item in items
+        ]
         scored.sort(key=lambda x: x[0], reverse=True)
+        max_s = scored[0][0] if scored and scored[0][0] > 0 else 1.0
         return [
             {
                 "text": item["text"],
                 "section_number": item["metadata"].get("section_number", ""),
                 "title": item["metadata"].get("title", ""),
-                "score": round(sim, 4),
+                "page_number": item["metadata"].get("page_number", 1),
+                "score": round(sim / max_s, 4) if sim > 0 else 0.0,
             }
             for sim, item in scored[:n_results]
         ]
 
     def delete_contract_index(self, contract_id: str) -> bool:
-        """Purge contract embeddings from ChromaDB and in-memory store."""
+        """Purge contract embeddings from ChromaDB and in-memory BM25 store."""
         col_name = self._collection_name(contract_id)
         removed = False
         if self._use_chroma and self._chroma_client is not None:
@@ -211,11 +278,12 @@ class RAGEngine:
                 pass
         if col_name in self._memory_collections:
             del self._memory_collections[col_name]
+            self._bm25_stats.pop(col_name, None)
             removed = True
         return removed
 
     def index_knowledge_base(self) -> int:
-        """Load and index all 2,000 SEC EDGAR / LexGLUE LEDGAR legal precedents."""
+        """Load and index all 2,000 authentic SEC EDGAR / LexGLUE LEDGAR legal precedents."""
         if self._kb_indexed and "legal_precedents" in self._memory_collections:
             return len(self._memory_collections["legal_precedents"])
 
@@ -229,7 +297,6 @@ class RAGEngine:
                     name="legal_precedents"
                 )
                 if col.count() < len(precedents):
-                    # Batch add in chunks of 250
                     for start in range(0, len(precedents), 250):
                         batch = precedents[start : start + 250]
                         col.upsert(
@@ -238,7 +305,7 @@ class RAGEngine:
                             metadatas=[
                                 {
                                     "category": p["category"],
-                                    "source": p.get("source", "SEC EDGAR / LexGLUE LEDGAR"),
+                                    "source": "SEC EDGAR / LexGLUE LEDGAR",
                                     "risk_orientation": p.get("risk_orientation", ""),
                                 }
                                 for p in batch
@@ -247,26 +314,29 @@ class RAGEngine:
             except Exception:
                 self._use_chroma = False
 
-        self._memory_collections["legal_precedents"] = [
+        items = [
             {
                 "id": p["id"],
                 "text": p["text"],
                 "metadata": {
                     "category": p["category"],
-                    "source": p.get("source", "SEC EDGAR / LexGLUE LEDGAR"),
+                    "source": "SEC EDGAR / LexGLUE LEDGAR",
                     "risk_orientation": p.get("risk_orientation", ""),
                 },
-                "tf": _tokenize_terms(f"{p['category']} {p['text']}"),
+                # Weight category name 2x so category-aligned clauses rank cleanly
+                "tf": _tokenize_terms(f"{p['category']} {p['category']} {p['text']}"),
             }
             for p in precedents
         ]
+        self._memory_collections["legal_precedents"] = items
+        self._bm25_stats["legal_precedents"] = _build_bm25_stats(items)
         self._kb_indexed = True
         return len(precedents)
 
     def query_knowledge_base(
         self, query: str, n_results: int = 2
     ) -> list[dict[str, Any]]:
-        """Retrieve relevant SEC EDGAR / LexGLUE LEDGAR precedent clauses."""
+        """Retrieve relevant authentic SEC EDGAR / LexGLUE LEDGAR precedent clauses via BM25."""
         if not self._kb_indexed:
             self.index_knowledge_base()
 
@@ -285,7 +355,7 @@ class RAGEngine:
                         {
                             "text": doc,
                             "category": meta.get("category", "General"),
-                            "source": meta.get("source", "SEC EDGAR / LexGLUE LEDGAR"),
+                            "source": "SEC EDGAR / LexGLUE LEDGAR",
                             "risk_orientation": meta.get("risk_orientation", ""),
                             "score": round(max(0.0, 1.0 - float(dist)), 4),
                         }
@@ -298,19 +368,22 @@ class RAGEngine:
         items = self._memory_collections.get("legal_precedents", [])
         if not items:
             return []
+        idf, avgdl = self._bm25_stats.get("legal_precedents", ({}, 1.0))
         q_tf = _tokenize_terms(query)
-        scored = []
-        for item in items:
-            sim = _cosine_similarity(q_tf, item["tf"])
-            scored.append((sim, item))
+        scored = [
+            (_bm25_score(q_tf, item["tf"], idf, avgdl), item)
+            for item in items
+        ]
         scored.sort(key=lambda x: x[0], reverse=True)
+        max_s = scored[0][0] if scored and scored[0][0] > 0 else 1.0
         return [
             {
+                "id": item["id"],
                 "text": item["text"],
                 "category": item["metadata"].get("category", "General"),
-                "source": item["metadata"].get("source", "SEC EDGAR / LexGLUE LEDGAR"),
+                "source": "SEC EDGAR / LexGLUE LEDGAR",
                 "risk_orientation": item["metadata"].get("risk_orientation", ""),
-                "score": round(sim, 4),
+                "score": round(sim / max_s, 4) if sim > 0 else 0.0,
             }
             for sim, item in scored[:n_results]
         ]

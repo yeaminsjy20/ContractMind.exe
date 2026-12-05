@@ -24,12 +24,22 @@ NOTICE_DAYS_RE = re.compile(
 )
 
 
+GOV_LAW_CLAUSE_RE = re.compile(
+    r"(?:governed\s+by|governing\s+law|construed\s+in\s+accordance\s+with|laws?\s+of\s+the\s+state\s+of|exclusive\s+jurisdiction)[^\n]{0,180}",
+    re.IGNORECASE,
+)
+
+
 def _extract_contract_profile(contract: Any) -> dict[str, Any]:
     text = getattr(contract, "raw_text", "") or ""
     title = getattr(contract, "title", "Contract")
     cid = getattr(contract, "id", "")
 
-    laws = [name for name, pat in LAW_PATTERNS if pat.search(text)]
+    # Prefer matches inside explicit Governing Law / Jurisdiction clauses so party addresses don't false-match
+    gov_snippets = " ".join(GOV_LAW_CLAUSE_RE.findall(text))
+    laws = [name for name, pat in LAW_PATTERNS if pat.search(gov_snippets)] if gov_snippets else []
+    if not laws:
+        laws = [name for name, pat in LAW_PATTERNS if pat.search(text)]
     primary_law = laws[0] if laws else "Unspecified"
 
     uncapped = bool(

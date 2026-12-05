@@ -99,14 +99,20 @@ async def get_llm_config() -> dict[str, Any]:
 @router.post("/llm/config")
 async def update_llm_config(payload: LLMConfigRequest) -> dict[str, Any]:
     """Update active LLM provider, model, or session API credentials."""
-    return llm_gateway.update_config(
-        provider=payload.provider,
-        model=payload.model,
-        gemini_api_key=payload.gemini_api_key,
-        openai_api_key=payload.openai_api_key,
-        anthropic_api_key=payload.anthropic_api_key,
-        ollama_base_url=payload.ollama_base_url,
-    )
+    try:
+        return llm_gateway.update_config(
+            provider=payload.provider,
+            model=payload.model,
+            gemini_api_key=payload.gemini_api_key,
+            openai_api_key=payload.openai_api_key,
+            anthropic_api_key=payload.anthropic_api_key,
+            ollama_base_url=payload.ollama_base_url,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
 
 
 @router.post("/deal-room/conflicts")
@@ -145,11 +151,14 @@ async def deal_room_conflicts(
 @router.post("/{contract_id}/trigger")
 async def trigger_analysis(
     contract_id: str,
+    negotiation_stance: str = Query("balanced"),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    """Trigger the 4-agent StateGraph orchestrator on an uploaded contract."""
+    """Trigger the conditional multi-round 4-agent StateGraph orchestrator on an uploaded contract."""
     contract = await get_contract_or_404(contract_id, db)
-    updated = await run_contract_analysis(db, contract)
+    updated = await run_contract_analysis(
+        db, contract, negotiation_stance=negotiation_stance
+    )
     return {
         "contract_id": updated.id,
         "status": updated.status,
@@ -373,10 +382,19 @@ def _synthesize_custom_rewrite(
     """Deterministic fallback rewrite reflecting common partner negotiation directives."""
     lower = custom_prompt.lower()
     additions: list[str] = []
-    if "2x" in lower or "two times" in lower or "cap" in lower:
-        additions.append("Aggregate liability under this clause shall be strictly capped at two times (2x) annual fees paid.")
-    if "15 day" in lower or "14 day" in lower or "cure" in lower:
-        additions.append("Any termination right requires thirty (30) days prior written notice and a cure opportunity.")
+    if "2x" in lower or "two times" in lower or "1.5x" in lower or "cap" in lower:
+        cap_mult = "1.5x" if "1.5x" in lower else "two times (2x)"
+        additions.append(
+            f"Aggregate liability under this clause shall be strictly capped at {cap_mult} annual fees paid."
+        )
+    if "day" in lower or "cure" in lower:
+        import re as _re
+
+        m_days = _re.search(r"(\d+)\s*-?\s*days?", lower)
+        cure_days = int(m_days.group(1)) if m_days else 30
+        additions.append(
+            f"Any termination right requires {cure_days} calendar days prior written notice and a cure opportunity."
+        )
     if "mutual" in lower or "bilateral" in lower:
         additions.append("All obligations, waivers, and fee-shifting remedies herein shall apply mutually and symmetrically to both parties.")
     if "delete" in lower or "ai" in lower or "train" in lower:

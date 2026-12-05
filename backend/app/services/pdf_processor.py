@@ -9,11 +9,15 @@ from typing import Any
 import fitz  # PyMuPDF
 
 
-# Ordered carefully so hyphenated/formatted patterns match before generic digit sequences
+# Ordered carefully so hyphenated/formatted patterns match before contextual bank numbers
 SSN_PATTERN = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
 EIN_PATTERN = re.compile(r"\b\d{2}-\d{7}\b")
 CREDIT_CARD_PATTERN = re.compile(r"\b(?:\d{4}[ -]?){3}\d{4}\b")
-BANK_ACCT_PATTERN = re.compile(r"\b\d{8,17}\b")
+# Context-aware bank/wire/routing account redaction to avoid false positives on contract IDs or dollar numbers
+BANK_ACCT_PATTERN = re.compile(
+    r"((?:bank|wire|checking|savings|routing|iban|aba|swift|account|acct)\s*(?:number|no\.?|#|id)?\s*[:#\-]?\s*)(\d{8,17})\b",
+    re.IGNORECASE,
+)
 
 SECTION_HEADER_PATTERN = re.compile(
     r"^\s*(?:(?P<prefix>Section|Article|SECTION|ARTICLE)\s+(?P<num1>[IVXLCDM]+|\d+(?:\.\d+)*)|(?P<num2>\d+(?:\.\d+)+|\d+\.))\s*(?:[:.\-\u2013\u2014]?\s*(?P<title>[A-Za-z][^\n]{1,100}))?$",
@@ -28,7 +32,7 @@ def redact_pii(text: str) -> str:
     redacted = SSN_PATTERN.sub("[REDACTED_SSN]", text)
     redacted = EIN_PATTERN.sub("[REDACTED_EIN]", redacted)
     redacted = CREDIT_CARD_PATTERN.sub("[REDACTED_CC]", redacted)
-    redacted = BANK_ACCT_PATTERN.sub("[REDACTED_BANK_ACCT]", redacted)
+    redacted = BANK_ACCT_PATTERN.sub(r"\1[REDACTED_BANK_ACCT]", redacted)
     return redacted
 
 
@@ -71,6 +75,7 @@ def extract_pdf_pages(file_bytes: bytes) -> list[dict[str, Any]]:
         for idx, page in enumerate(doc, start=1):
             page_text = page.get_text("text") or ""
             markdown_tables: list[str] = []
+            table_bboxes: list[Any] = []
             try:
                 tables = page.find_tables()
                 if tables and getattr(tables, "tables", None):
@@ -79,11 +84,31 @@ def extract_pdf_pages(file_bytes: bytes) -> list[dict[str, Any]]:
                         md = _format_table_markdown(extracted)
                         if md:
                             markdown_tables.append(md)
+                            if getattr(tbl, "bbox", None):
+                                table_bboxes.append(fitz.Rect(tbl.bbox))
             except Exception:
-                # Some PDF versions/pages may not yield structured tables cleanly
                 markdown_tables = []
+                table_bboxes = []
 
-            combined = page_text.strip()
+            # Exclude text blocks inside detected table bounding boxes to avoid duplicating table text
+            if table_bboxes:
+                blocks = page.get_text("blocks") or []
+                non_table_parts: list[str] = []
+                for blk in blocks:
+                    blk_rect = fitz.Rect(blk[:4])
+                    blk_txt = (blk[4] or "").strip()
+                    if not blk_txt:
+                        continue
+                    in_table = any(
+                        blk_rect.intersects(tb) and (blk_rect & tb).get_area() > 0.5 * max(1.0, blk_rect.get_area())
+                        for tb in table_bboxes
+                    )
+                    if not in_table:
+                        non_table_parts.append(blk_txt)
+                combined = "\n\n".join(non_table_parts).strip()
+            else:
+                combined = page_text.strip()
+
             if markdown_tables:
                 combined = (
                     combined

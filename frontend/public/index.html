@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ContractMind v2.0 — Autonomous Multi-Agent Legal Intelligence Studio</title>
+  <title>ContractMind v3.0 — Autonomous Multi-Agent Legal Intelligence Studio</title>
 
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -102,8 +102,8 @@
               <i class="fa-solid fa-scale-balanced"></i>
             </div>
             <div>
-              <div class="font-bold text-ink-900 leading-tight">ContractMind v2.0</div>
-              <div class="text-[11px] text-ink-500">Neo-Legal Multi-Agent Suite</div>
+              <div class="font-bold text-ink-900 leading-tight">ContractMind v3.0</div>
+              <div class="text-[11px] text-ink-500">Multi-Round Legal Negotiation Suite</div>
             </div>
           </div>
           <button @click="drawerOpen = false" class="w-8 h-8 rounded-full bg-sand-100 hover:bg-sand-200 text-ink-700 flex items-center justify-center">
@@ -188,7 +188,7 @@
           </div>
           <div>
             <span class="font-extrabold tracking-tight text-base text-ink-900">ContractMind</span>
-            <span class="ml-1.5 text-[11px] font-mono font-semibold px-2 py-0.5 rounded-full bg-brand-50 text-brand-700 border border-brand-200">v2.0</span>
+            <span class="ml-1.5 text-[11px] font-mono font-semibold px-2 py-0.5 rounded-full bg-brand-50 text-brand-700 border border-brand-200">v3.0</span>
           </div>
         </div>
       </div>
@@ -209,8 +209,8 @@
       <!-- Right Engine Status & Avatar Ring -->
       <div class="flex items-center gap-2.5">
         <button @click="settingsOpen = true" class="hidden sm:flex items-center gap-2 px-3 py-1.5 rounded-full bg-white border border-sand-200 hover:border-brand-200 text-xs font-medium text-ink-800 transition">
-          <span class="w-2 h-2 rounded-full" :class="llmStatus.keys_configured?.[llmStatus.active_provider] ? 'bg-emerald-600' : 'bg-amber-500'"></span>
-          <span class="font-mono text-[11px]" x-text="llmStatus.active_model || 'gemini-2.5-flash'"></span>
+          <span class="w-2 h-2 rounded-full" :class="llmStatus.live_capable ? 'bg-emerald-600' : 'bg-amber-500'"></span>
+          <span class="font-mono text-[11px]" x-text="(llmStatus.live_capable ? 'LIVE · ' : 'HYBRID · ') + (llmStatus.active_model || 'gemini-2.5-flash')"></span>
         </button>
         <button @click="settingsOpen = true" title="AI Engine Settings" class="w-9 h-9 rounded-full bg-brand-50 border-2 border-brand-600 text-brand-700 font-bold text-xs flex items-center justify-center hover:bg-brand-600 hover:text-white transition">
           <i class="fa-solid fa-gear"></i>
@@ -233,7 +233,7 @@
           <i class="fa-solid fa-robot text-lg"></i>
         </div>
         <div>
-          <h3 class="font-bold text-lg text-ink-900">4-Agent StateGraph Running</h3>
+          <h3 class="font-bold text-lg text-ink-900">Conditional Multi-Round StateGraph</h3>
           <p class="text-xs text-ink-500" x-text="analysisStageText"></p>
         </div>
       </div>
@@ -395,9 +395,23 @@
           </label>
         </div>
 
-        <!-- Playbook Cards -->
+        <!-- Playbook Cards & Negotiation Posture -->
         <div class="lg:col-span-6 space-y-3">
-          <div class="text-xs font-semibold text-ink-500 uppercase tracking-wider">Select Corporate Playbook Standard</div>
+          <div class="text-xs font-semibold text-ink-500 uppercase tracking-wider">Negotiation Posture</div>
+          <div class="grid grid-cols-3 gap-2">
+            <template x-for="st in stanceOptions" :key="st.id">
+              <button
+                type="button"
+                @click="negotiationStance = st.id"
+                class="p-2.5 rounded-2xl border text-left transition"
+                :class="negotiationStance === st.id ? 'bg-ink-900 text-white border-ink-900 shadow-xs' : 'bg-sand-50 text-ink-800 border-sand-200 hover:border-brand-200'"
+              >
+                <div class="text-xs font-bold" x-text="st.label"></div>
+                <div class="text-[10px] mt-0.5" :class="negotiationStance === st.id ? 'text-stone-300' : 'text-ink-500'" x-text="st.desc"></div>
+              </button>
+            </template>
+          </div>
+          <div class="text-xs font-semibold text-ink-500 uppercase tracking-wider pt-1">Select Corporate Playbook Standard</div>
           <div class="grid grid-cols-1 gap-2.5">
             <template x-for="pb in playbooks" :key="pb.id">
               <div
@@ -589,8 +603,13 @@
             <span class="px-3 py-1 rounded-full bg-amber-100 text-amber-800 text-xs font-bold" x-text="pendingCount + ' Pending'"></span>
             <span class="px-3 py-1 rounded-full bg-rose-100 text-rose-800 text-xs font-bold" x-text="rejectedCount + ' Rejected'"></span>
           </div>
-          <div class="text-xs text-ink-500 mt-2">
-            Playbook: <span class="font-semibold text-ink-800" x-text="activeContract?.playbook_name"></span>
+          <div class="text-xs text-ink-500 mt-2 flex items-center gap-2 flex-wrap">
+            <span>Playbook: <span class="font-semibold text-ink-800" x-text="activeContract?.playbook_name"></span></span>
+            <span class="px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800 font-mono text-[10px] font-bold">
+              <i class="fa-solid fa-shield-check mr-1"></i>
+              <span x-text="(activeContract?.risk_summary?.quote_verification?.faithfulness_pct ?? 100) + '% Quote Verified'"></span>
+            </span>
+            <span class="px-2 py-0.5 rounded-full bg-brand-50 border border-brand-200 text-brand-700 font-mono text-[10px] font-bold" x-text="'Rounds: ' + (activeContract?.risk_summary?.negotiation_rounds || 1) + ' · ' + ((activeContract?.risk_summary?.negotiation_stance || negotiationStance) + '').toUpperCase()"></span>
           </div>
         </div>
       </div>
@@ -694,6 +713,12 @@
                 <span class="px-3 py-1 rounded-full bg-ink-900 text-white text-xs font-mono font-bold" x-text="'Section ' + rl.section_number"></span>
                 <span class="px-2.5 py-1 rounded-full text-[11px] font-bold uppercase" :class="severityBadgeClass(rl.risk_severity)" x-text="rl.risk_severity"></span>
                 <span class="px-2.5 py-1 rounded-full text-[11px] font-bold" :class="rl.accepted === true ? 'bg-emerald-100 text-emerald-800' : (rl.accepted === false ? 'bg-rose-100 text-rose-800' : 'bg-amber-100 text-amber-800')" x-text="rl.accepted === true ? 'ACCEPTED' : (rl.accepted === false ? 'REJECTED' : 'PENDING')"></span>
+                <span x-show="rl.quote_verified !== false" class="px-2.5 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800 text-[10px] font-mono font-bold">
+                  <i class="fa-solid fa-check-circle mr-1"></i><span x-text="'Quote Verified · p.' + (rl.page_number || 1)"></span>
+                </span>
+                <span x-show="(rl.negotiation_rounds || 1) >= 2" class="px-2.5 py-1 rounded-full bg-brand-50 border border-brand-200 text-brand-700 text-[10px] font-mono font-bold">
+                  Round 2 Consensus
+                </span>
               </div>
 
               <!-- Accept / Reject / Reset Controls -->
@@ -777,18 +802,29 @@
               <div class="p-4 rounded-2xl bg-sand-50 border border-sand-200">
                 <div class="flex items-center justify-between gap-2 mb-1">
                   <div class="text-xs font-bold text-ink-900" x-text="'Section ' + sec.section_number + ' — ' + sec.title"></div>
-                  <template x-if="redlineForSection(sec.section_number)">
-                    <span class="text-[10px] font-mono px-2 py-0.5 rounded-full bg-brand-50 text-brand-700 border border-brand-200">REDLINED</span>
+                  <template x-if="redlinesForSection(sec.section_number).length > 0">
+                    <span class="text-[10px] font-mono px-2 py-0.5 rounded-full bg-brand-50 text-brand-700 border border-brand-200" x-text="redlinesForSection(sec.section_number).length + ' REDLINE' + (redlinesForSection(sec.section_number).length > 1 ? 'S' : '')"></span>
                   </template>
                 </div>
-                <template x-if="redlineForSection(sec.section_number)">
-                  <div class="text-xs leading-relaxed whitespace-pre-wrap">
-                    <template x-for="(tok, tidx) in (redlineForSection(sec.section_number).diff_tokens || [])" :key="tidx">
-                      <span :class="tok.type === 'insert' ? 'diff-ins' : (tok.type === 'delete' ? 'diff-del' : 'text-ink-900')" x-text="tok.text"></span>
+                <template x-if="redlinesForSection(sec.section_number).length > 0">
+                  <div class="space-y-3">
+                    <template x-for="secRl in redlinesForSection(sec.section_number)" :key="secRl.id">
+                      <div class="text-xs leading-relaxed whitespace-pre-wrap border-t first:border-t-0 border-sand-200 pt-2 first:pt-0">
+                        <template x-if="secRl.accepted === false">
+                          <span class="text-ink-800" x-text="secRl.original_text"></span>
+                        </template>
+                        <template x-if="secRl.accepted !== false">
+                          <span>
+                            <template x-for="(tok, tidx) in (secRl.diff_tokens || [])" :key="tidx">
+                              <span :class="tok.type === 'insert' ? 'diff-ins' : (tok.type === 'delete' ? 'diff-del' : 'text-ink-900')" x-text="tok.text"></span>
+                            </template>
+                          </span>
+                        </template>
+                      </div>
                     </template>
                   </div>
                 </template>
-                <template x-if="!redlineForSection(sec.section_number)">
+                <template x-if="redlinesForSection(sec.section_number).length === 0">
                   <div class="text-xs text-ink-800 whitespace-pre-wrap leading-relaxed" x-text="sec.text"></div>
                 </template>
               </div>
@@ -1129,14 +1165,23 @@
             </template>
           </select>
         </div>
-        <div>
+        <div x-show="llmForm.provider === 'gemini'">
           <label class="font-bold text-ink-700 block mb-1">Gemini API Key (session only)</label>
-          <input type="password" x-model="llmForm.gemini_api_key" placeholder="Leave blank to keep env key or simulation fallback" class="w-full px-3 py-2 rounded-xl bg-sand-50 border border-sand-200" />
+          <input type="password" x-model="llmForm.gemini_api_key" placeholder="AIza... (blank keeps env key or hybrid fallback)" class="w-full px-3 py-2 rounded-xl bg-sand-50 border border-sand-200" />
         </div>
-        <div>
-          <label class="font-bold text-ink-700 block mb-1">Ollama Base URL</label>
+        <div x-show="llmForm.provider === 'openai'">
+          <label class="font-bold text-ink-700 block mb-1">OpenAI API Key (session only)</label>
+          <input type="password" x-model="llmForm.openai_api_key" placeholder="sk-... (blank keeps env key or hybrid fallback)" class="w-full px-3 py-2 rounded-xl bg-sand-50 border border-sand-200" />
+        </div>
+        <div x-show="llmForm.provider === 'anthropic'">
+          <label class="font-bold text-ink-700 block mb-1">Anthropic API Key (session only)</label>
+          <input type="password" x-model="llmForm.anthropic_api_key" placeholder="sk-ant-... (blank keeps env key or hybrid fallback)" class="w-full px-3 py-2 rounded-xl bg-sand-50 border border-sand-200" />
+        </div>
+        <div x-show="llmForm.provider === 'ollama'">
+          <label class="font-bold text-ink-700 block mb-1">Ollama Base URL (localhost or HTTPS)</label>
           <input type="text" x-model="llmForm.ollama_base_url" class="w-full px-3 py-2 rounded-xl bg-sand-50 border border-sand-200" />
         </div>
+        <div x-show="llmStatus.last_error" class="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-[11px] text-rose-800 font-mono" x-text="'Last provider warning: ' + llmStatus.last_error"></div>
       </div>
       <button @click="saveLLMConfig()" class="w-full py-2.5 rounded-2xl bg-ink-900 hover:bg-ink-800 text-white text-xs font-bold transition">
         Save Engine Configuration
@@ -1176,13 +1221,19 @@
         searchQuery: '',
         sampleCategory: 'All',
         selectedPlaybook: 'Standard Corporate Playbook',
+        negotiationStance: 'balanced',
+        stanceOptions: [
+          { id: 'aggressive', label: 'Buyer-Strict', desc: 'Max caps, 0 AI use' },
+          { id: 'balanced', label: 'Market Balanced', desc: 'Bilateral 1x/2x caps' },
+          { id: 'friendly', label: 'Fast-Close', desc: 'Low-friction edits' },
+        ],
         playbooks: [],
         contracts: [],
         activeContract: null,
         playbookAudit: null,
         auditSummary: {},
-        llmStatus: { active_provider: 'gemini', active_model: 'gemini-2.5-flash', available_providers: {}, keys_configured: {} },
-        llmForm: { provider: 'gemini', model: 'gemini-2.5-flash', gemini_api_key: '', ollama_base_url: 'http://localhost:11434' },
+        llmStatus: { active_provider: 'gemini', active_model: 'gemini-2.5-flash', available_providers: {}, keys_configured: {}, live_capable: false, last_error: null },
+        llmForm: { provider: 'gemini', model: 'gemini-2.5-flash', gemini_api_key: '', openai_api_key: '', anthropic_api_key: '', ollama_base_url: 'http://localhost:11434' },
 
         studioTab: 'redlines',
         studioTabs: [
@@ -1315,8 +1366,8 @@
           return 'bg-emerald-100 text-emerald-800';
         },
 
-        redlineForSection(secNum) {
-          return (this.activeContract?.redlines || []).find(r => String(r.section_number) === String(secNum));
+        redlinesForSection(secNum) {
+          return (this.activeContract?.redlines || []).filter(r => String(r.section_number) === String(secNum));
         },
 
         syncScroll(source) {
@@ -1385,42 +1436,75 @@
           this.notify('Audit telemetry logs cleared');
         },
 
-        startProgressAnimation() {
-          this.analyzing = true;
-          this.analysisProgress = 0;
-          this.analysisStageText = 'Auditor Agent scanning clauses...';
-          this._progTimer = setInterval(() => {
-            if (this.analysisProgress < 3) {
-              this.analysisProgress++;
-              this.analysisStageText = this.analysisSteps[this.analysisProgress].desc;
+        streamContractAnalysis(contractId) {
+          return new Promise((resolve, reject) => {
+            this.analyzing = true;
+            this.analysisProgress = 0;
+            this.analysisStageText = 'Connecting live SSE stream to multi-agent StateGraph...';
+            const stageIdx = { auditor: 0, opposing: 1, redline: 2, obligation: 3 };
+            const esUrl = `/api/v1/stream/${encodeURIComponent(contractId)}?negotiation_stance=${encodeURIComponent(this.negotiationStance)}`;
+            let settled = false;
+            try {
+              const es = new EventSource(esUrl);
+              es.addEventListener('progress', (ev) => {
+                try {
+                  const data = JSON.parse(ev.data);
+                  const idx = stageIdx[data.stage] ?? 0;
+                  this.analysisProgress = data.status === 'completed' ? Math.min(3, idx + 1) : idx;
+                  const rTag = data.round ? `[Round ${data.round}] ` : '';
+                  this.analysisStageText = rTag + (data.message || 'Running agent...');
+                } catch (e) {}
+              });
+              es.addEventListener('completed', () => {
+                if (settled) return;
+                settled = true;
+                es.close();
+                this.analysisProgress = 4;
+                setTimeout(() => { this.analyzing = false; }, 180);
+                resolve();
+              });
+              es.addEventListener('error', async () => {
+                if (settled) return;
+                settled = true;
+                es.close();
+                // Graceful fallback to synchronous trigger if proxy blocks SSE
+                try {
+                  const r = await fetch(`/api/v1/analysis/${contractId}/trigger?negotiation_stance=${encodeURIComponent(this.negotiationStance)}`, { method: 'POST' });
+                  if (!r.ok) throw new Error('Trigger failed');
+                  this.analysisProgress = 4;
+                  setTimeout(() => { this.analyzing = false; }, 180);
+                  resolve();
+                } catch (err) {
+                  this.analyzing = false;
+                  reject(err);
+                }
+              });
+            } catch (err) {
+              this.analyzing = false;
+              reject(err);
             }
-          }, 550);
-        },
-
-        stopProgressAnimation() {
-          if (this._progTimer) clearInterval(this._progTimer);
-          this.analysisProgress = 4;
-          setTimeout(() => { this.analyzing = false; }, 220);
+          });
         },
 
         async runSample(sampleType) {
-          this.startProgressAnimation();
           try {
-            const url = `/api/v1/contracts/demo/${sampleType}?playbook_name=${encodeURIComponent(this.selectedPlaybook)}`;
+            const url = `/api/v1/contracts/demo/${sampleType}?playbook_name=${encodeURIComponent(this.selectedPlaybook)}&negotiation_stance=${encodeURIComponent(this.negotiationStance)}&auto_analyze=false`;
             const res = await fetch(url, { method: 'POST' });
-            if (!res.ok) throw new Error('Demo failed');
-            const detail = await res.json();
+            if (!res.ok) throw new Error('Demo creation failed');
+            const created = await res.json();
+            await this.streamContractAnalysis(created.id);
+            const detailRes = await fetch(`/api/v1/contracts/${created.id}`);
+            const detail = detailRes.ok ? await detailRes.json() : created;
             this.activeContract = detail;
             this.studioTab = 'redlines';
             this.redlineRiskFilter = 'ALL';
             this.redlineDecisionFilter = 'ALL';
-            await Promise.all([this.loadContracts(), this.loadPlaybookCompliance(), this.loadAuditSummary()]);
+            await Promise.all([this.loadContracts(), this.loadPlaybookCompliance(), this.loadAuditSummary(), this.loadLLMConfig()]);
             this.view = 'studio';
-            this.notify('Completed 4-agent analysis for ' + detail.title);
+            this.notify('Completed multi-round analysis for ' + detail.title);
           } catch (e) {
+            this.analyzing = false;
             this.notify('Sample analysis failed', 'error');
-          } finally {
-            this.stopProgressAnimation();
           }
         },
 
@@ -1436,24 +1520,29 @@
         },
 
         async uploadContractFile(file) {
-          this.startProgressAnimation();
           try {
             const fd = new FormData();
             fd.append('file', file);
             fd.append('playbook_name', this.selectedPlaybook);
-            fd.append('auto_analyze', 'true');
+            fd.append('negotiation_stance', this.negotiationStance);
+            fd.append('auto_analyze', 'false');
             const res = await fetch('/api/v1/contracts/upload', { method: 'POST', body: fd });
-            if (!res.ok) throw new Error('Upload failed');
-            const detail = await res.json();
+            if (!res.ok) {
+              const errData = await res.json().catch(() => ({}));
+              throw new Error(errData.detail || 'Upload failed');
+            }
+            const created = await res.json();
+            await this.streamContractAnalysis(created.id);
+            const detailRes = await fetch(`/api/v1/contracts/${created.id}`);
+            const detail = detailRes.ok ? await detailRes.json() : created;
             this.activeContract = detail;
             this.studioTab = 'redlines';
-            await Promise.all([this.loadContracts(), this.loadPlaybookCompliance(), this.loadAuditSummary()]);
+            await Promise.all([this.loadContracts(), this.loadPlaybookCompliance(), this.loadAuditSummary(), this.loadLLMConfig()]);
             this.view = 'studio';
             this.notify('Ingested & analyzed ' + detail.original_filename);
           } catch (e) {
-            this.notify('File upload failed', 'error');
-          } finally {
-            this.stopProgressAnimation();
+            this.analyzing = false;
+            this.notify(e?.message || 'File upload failed', 'error');
           }
         },
 

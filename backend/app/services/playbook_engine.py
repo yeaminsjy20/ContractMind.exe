@@ -1,7 +1,36 @@
-"""Playbook rule adherence & policy deviation scorer."""
+"""Playbook rule adherence & negation-aware policy deviation scorer."""
 from __future__ import annotations
 
+import re
 from typing import Any
+
+
+NEGATION_WINDOW_RE = re.compile(
+    r"\b(?:not|never|no|prohibit(?:ed|s)?|forbid(?:den|s)?|shall\s+not|will\s+not|must\s+not|without\s+any|neither\s+party\s+shall)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_term_violated(term: str, raw_text: str) -> bool:
+    """Return True if term appears in raw_text without an immediately preceding legal negation."""
+    if not term:
+        return False
+    start = 0
+    while True:
+        idx = raw_text.find(term, start)
+        if idx == -1:
+            return False
+        # Inspect preceding sentence context (up to 160 chars) for legal negation cues
+        prefix = raw_text[max(0, idx - 160) : idx]
+        last_sep = max(prefix.rfind("."), prefix.rfind("\n"), prefix.rfind(";"))
+        if last_sep != -1:
+            prefix = prefix[last_sep + 1 :]
+        # If the unacceptable term itself begins with "no " or "without ", don't treat that as negation
+        if term.startswith(("no ", "without ", "not ")):
+            return True
+        if not NEGATION_WINDOW_RE.search(prefix):
+            return True
+        start = idx + len(term)
 
 
 def evaluate_playbook_compliance(
@@ -34,11 +63,6 @@ def evaluate_playbook_compliance(
         for rl in redlines
         if rl.get("accepted") is not False
     )
-    accepted_texts = " ".join(
-        str(rl.get("suggested_text", "")).lower()
-        for rl in redlines
-        if rl.get("accepted") is True
-    )
 
     rule_checks: list[dict[str, Any]] = []
     score_sum = 0.0
@@ -51,16 +75,32 @@ def evaluate_playbook_compliance(
         preferred_fallback = rule.get("preferred_fallback", "")
         severity = str(rule.get("severity_if_missing", "HIGH")).upper()
 
-        matched_violations = [term for term in unacceptable if term and term in raw_text]
+        matched_violations = [
+            term for term in unacceptable if _is_term_violated(term, raw_text)
+        ]
 
-        # Check if redlines remediate the deviation
-        category_tokens = [w for w in category.lower().split() if len(w) > 3]
+        # Check if redlines explicitly remediate the matched violation(s) or rule category
+        generic_words = {"rights", "data", "period", "notice", "scope", "policy", "rule"}
+        category_tokens = [
+            w for w in re.findall(r"[a-z]+", category.lower())
+            if len(w) > 3 and w not in generic_words
+        ]
         matching_redlines = [
             rl
             for rl in redlines
-            if any(
-                tok in (str(rl.get("legal_rationale", "")) + " " + str(rl.get("suggested_text", ""))).lower()
-                for tok in category_tokens
+            if (
+                any(
+                    v in str(rl.get("original_text", "")).lower()
+                    and not _is_term_violated(v, str(rl.get("suggested_text", "")).lower())
+                    for v in matched_violations
+                )
+                or (
+                    category_tokens
+                    and any(
+                        tok in (str(rl.get("legal_rationale", "")) + " " + str(rl.get("category", ""))).lower()
+                        for tok in category_tokens
+                    )
+                )
             )
         ]
 

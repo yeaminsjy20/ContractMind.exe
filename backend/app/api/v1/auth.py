@@ -1,11 +1,13 @@
 """Authentication endpoints for optional enterprise workspace sign-in."""
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, status
+from jose import JWTError, jwt
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import settings
 from app.core.security import create_access_token, get_password_hash, verify_password
 from app.database import get_db
 from app.models.user import User
@@ -61,9 +63,44 @@ async def login_for_token(
 
 
 @router.get("/me")
-async def get_workspace_profile() -> dict:
-    return {
-        "workspace": "ContractMind Legal Studio v2.0",
-        "role": "Senior Commercial Counsel",
-        "authenticated": True,
-    }
+async def get_workspace_profile(
+    authorization: str | None = Header(default=None),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Verify Bearer JWT token if provided and return real authentication status."""
+    if not authorization or not authorization.lower().startswith("bearer "):
+        return {
+            "workspace": "ContractMind Legal Studio v3.0",
+            "role": "Guest Counsel",
+            "authenticated": False,
+        }
+    token = authorization.split(" ", 1)[1].strip()
+    try:
+        payload = jwt.decode(
+            token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM]
+        )
+        user_id = payload.get("sub")
+        if not user_id:
+            raise JWTError("Missing subject")
+        res = await db.execute(select(User).where(User.id == user_id))
+        user = res.scalars().first()
+        if not user:
+            return {
+                "workspace": "ContractMind Legal Studio v3.0",
+                "role": "Guest Counsel",
+                "authenticated": False,
+            }
+        return {
+            "workspace": "ContractMind Legal Studio v3.0",
+            "user_id": user.id,
+            "email": user.email,
+            "full_name": user.full_name,
+            "role": user.role,
+            "authenticated": True,
+        }
+    except JWTError:
+        return {
+            "workspace": "ContractMind Legal Studio v3.0",
+            "role": "Guest Counsel",
+            "authenticated": False,
+        }

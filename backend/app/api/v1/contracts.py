@@ -72,25 +72,42 @@ def _to_detail(c: Contract) -> ContractDetailResponse:
     )
 
 
+MAX_UPLOAD_BYTES = 15 * 1024 * 1024  # 15 MB
+ALLOWED_EXTENSIONS = {".pdf", ".docx", ".txt", ".md"}
+
+
 @router.post("/upload", response_model=ContractDetailResponse, status_code=status.HTTP_201_CREATED)
 async def upload_contract(
     file: UploadFile = File(...),
     title: Optional[str] = Form(None),
     playbook_name: str = Form("Standard Corporate Playbook"),
+    negotiation_stance: str = Form("balanced"),
     auto_analyze: bool = Form(True),
     db: AsyncSession = Depends(get_db),
 ) -> ContractDetailResponse:
     """Ingest PDF/DOCX/TXT contract, extract tables & sections, redact PII, index RAG, and optionally analyze."""
     filename = file.filename or "uploaded_contract.pdf"
+    safe_name = Path(filename).name
+    ext = Path(safe_name).suffix.lower()
+    if ext not in ALLOWED_EXTENSIONS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported file type '{ext}'. Allowed: {', '.join(sorted(ALLOWED_EXTENSIONS))}",
+        )
+
     file_bytes = await file.read()
     if not file_bytes:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Uploaded file is empty.",
         )
+    if len(file_bytes) > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="Uploaded file exceeds 15 MB limit.",
+        )
 
     contract_id = str(uuid.uuid4())
-    safe_name = Path(filename).name
     dest_path = settings.UPLOAD_DIR / f"{contract_id}_{safe_name}"
     dest_path.write_bytes(file_bytes)
 
@@ -118,7 +135,9 @@ async def upload_contract(
     rag_engine.index_contract(contract.id, parsed["sections"])
 
     if auto_analyze:
-        contract = await run_contract_analysis(db, contract)
+        contract = await run_contract_analysis(
+            db, contract, negotiation_stance=negotiation_stance
+        )
 
     return _to_detail(contract)
 
@@ -127,9 +146,11 @@ async def upload_contract(
 async def load_demo_contract(
     sample_type: str,
     playbook_name: Optional[str] = Query(None),
+    negotiation_stance: str = Query("balanced"),
+    auto_analyze: bool = Query(True),
     db: AsyncSession = Depends(get_db),
 ) -> ContractDetailResponse:
-    """Instant load and auto-analysis of one of the 6 benchmark commercial contracts."""
+    """Instant load and optional auto-analysis of one of the 6 benchmark commercial contracts."""
     key = sample_type.lower().strip()
     if key not in SAMPLE_CONTRACTS:
         raise HTTPException(
@@ -156,7 +177,10 @@ async def load_demo_contract(
     await db.refresh(contract)
 
     rag_engine.index_contract(contract.id, parsed["sections"])
-    contract = await run_contract_analysis(db, contract)
+    if auto_analyze:
+        contract = await run_contract_analysis(
+            db, contract, negotiation_stance=negotiation_stance
+        )
     return _to_detail(contract)
 
 
